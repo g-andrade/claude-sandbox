@@ -82,7 +82,11 @@ services:
       # Claude's config and history, and dependency caches.
       - home:/home/sandbox
     tmpfs:
-      - /tmp
+      # exec: tools unpack native code here and load it (Tailwind's standalone
+      # binary, build scripts). Docker's default, noexec, would add nothing:
+      # the workspace and home are writable and executable anyway. This is the
+      # container's own tmpfs, not the host's /tmp.
+      - /tmp:exec
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: ${MEM_LIMIT:-8g}
