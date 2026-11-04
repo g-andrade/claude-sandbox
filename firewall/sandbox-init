@@ -20,9 +20,30 @@ shift 2
 # Subnets of the Docker networks this container is attached to.
 local_nets=$(ip -4 route show scope link | awk '{print $1}' | paste -sd, -)
 
+# The proxy port plus SERVICE_PORTS (comma-separated, for the project's
+# services), deduplicated. Anything but port numbers stops the container.
+claude_ports() {
+  extra=$(printf '%s' "${SERVICE_PORTS:-}" | tr -d ' ')
+  if ! printf '%s\n' "$extra" | grep -Eqx '([1-9][0-9]{0,4}(,[1-9][0-9]{0,4})*)?'; then
+    echo "sandbox-init: invalid SERVICE_PORTS: ${SERVICE_PORTS:-}" >&2
+    exit 1
+  fi
+  for port in $(printf '%s' "$extra" | tr , ' '); do
+    if [ "$port" -gt 65535 ]; then
+      echo "sandbox-init: invalid port in SERVICE_PORTS: $port" >&2
+      exit 1
+    fi
+  done
+  printf '3128,%s\n' "$extra" | tr , '\n' | grep . | sort -nu | paste -sd, -
+}
+
 case $role in
-  # Only the proxy port, on the sandbox's own networks.
-  claude) allow="ip daddr { $local_nets } tcp dport 3128 accept" ;;
+  # Only the proxy port and the project's service ports, on the sandbox's own
+  # networks (the internal one, where the host has no address).
+  claude)
+    ports=$(claude_ports)
+    allow="ip daddr { $local_nets } tcp dport { $ports } accept"
+    ;;
   # Only the dev server port, on the sandbox's own networks.
   devport) allow="ip daddr { $local_nets } tcp dport 5173 accept" ;;
   # Only web ports, on public addresses.

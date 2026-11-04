@@ -42,9 +42,9 @@ Nothing is installed on the host.
 
 ## Requirements
 
-Linux with Docker Engine and the Compose plugin (`docker compose`), plus bash
-and git. Tested with Docker 29 and Compose 5; macOS and Docker Desktop are
-untested.
+Linux with Docker Engine 28 or later and the Compose plugin (`docker compose`),
+plus bash and git. Tested with Docker 29 and Compose 5; macOS and Docker
+Desktop are untested.
 
 ## Setup (once)
 
@@ -67,8 +67,8 @@ From inside a project:
 | `claude-sandbox verify` | Check that allowed traffic works and everything else is blocked |
 | `claude-sandbox logs` | Follow the proxy log (every allowed and denied request) |
 | `claude-sandbox reload` | Apply allowlist changes |
-| `claude-sandbox info` | Settings file, dev server URL, toolchain and allowlist paths |
-| `claude-sandbox down` / `rm` | Stop / delete the sandbox (`rm` also deletes its home directory) |
+| `claude-sandbox info` | Settings file, dev server URL, toolchain, allowlist and services paths |
+| `claude-sandbox down` / `rm` | Stop / delete the sandbox (`rm` also deletes its home directory and services' volumes) |
 
 From anywhere: `claude-sandbox list`, `claude-sandbox rm <id>`, `claude-sandbox rebuild` (updates
 Claude Code and base images; each sandbox rebuilds on its next start).
@@ -129,6 +129,50 @@ each project gets its own port. To reach it from a phone, set
 `DEV_BIND=0.0.0.0` in the project's settings file (see `claude-sandbox info`) and run
 `claude-sandbox up`. iOS needs HTTPS for service workers; run mkcert or a tunnel on
 the host, not in the sandbox.
+
+The claude container gets 8 GB of memory and 4 CPUs. To change that, set
+`MEM_LIMIT` (e.g. `12g`) and `CPUS` in the settings file and run `claude-sandbox up`.
+
+## Services
+
+A project that needs servers next to Claude, such as a database, defines them
+in a compose override on the host: `compose.override.yaml` next to the
+project's settings file (`claude-sandbox info` shows the path). It's outside
+the project, so nothing in the sandbox can change it. For example:
+
+```yaml
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: dev
+    volumes: [pg-data:/var/lib/postgresql]
+    networks: [internal]
+volumes:
+  pg-data:
+```
+
+Then, in the settings file, list the ports Claude may reach and the names that
+bypass the proxy, and run `claude-sandbox up`:
+
+```sh
+SERVICE_PORTS=5432
+SERVICE_HOSTS=postgres
+```
+
+- **`networks: [internal]`, and no other.** That network has no route out
+  and the host has no address on it. Without a `networks` key a service gets
+  a default network with internet access.
+- **Treat a service as part of the sandbox.** Claude can drive it (a Postgres
+  superuser can run shell commands and read files), so give it nothing you
+  wouldn't give Claude: named volumes only, no bind mounts of host paths
+  (nor volumes backed by one), no `privileged`, `cap_add`, `devices` or host
+  namespaces (`pid: host`, ...).
+- Like Claude, services can reach the allowlisted domains through the proxy,
+  and nothing else.
+- `claude-sandbox verify` checks the first two points (except volumes backed by
+  host paths). `claude-sandbox rm` deletes the services' volumes, except
+  `external: true` ones, and the override file itself.
 
 ## Known limits
 

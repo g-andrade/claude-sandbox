@@ -11,7 +11,8 @@ and manages one instance per project. See README.md for the user-facing view.
 - `compose.yaml`: one instance, parameterised by `instances/<id>/instance.env`
   plus `HOST_UID`/`HOST_GID` from `claude-sandbox`. Services: `claude` (the project's
   image, untrusted), `claude-net` (owns claude's network namespace), `proxy`,
-  `devport`.
+  `devport`. A project's own services (databases, ...) come from
+  `instances/<id>/compose.override.yaml`, written by the user on the host.
 - `claude/Dockerfile`, `claude/install-layer`: the sandbox layer, built on top
   of each project's toolchain image. Installs packages with apt, apk or dnf,
   copies in the Claude binary for the image's libc, adds the host user.
@@ -24,8 +25,9 @@ and manages one instance per project. See README.md for the user-facing view.
 - `.dockerignore`: shared images build with the repo root as context; only
   the files they COPY are sent.
 - `instances/<id>/`: per-project state (gitignored): `instance.env`, the
-  approved copies `allowlist.approved.txt` and `Dockerfile.approved`, and
-  `image.stamp` (what the project's image was last built from).
+  approved copies `allowlist.approved.txt` and `Dockerfile.approved`,
+  `image.stamp` (what the project's image was last built from) and,
+  optionally, `compose.override.yaml` (the project's services).
 - `.env`: shared secrets (gitignored). `.env.example` is its template.
 - `.github/workflows/shellcheck.yml`: CI, runs the shellcheck command below.
 
@@ -38,7 +40,15 @@ Every change must keep these true. `claude-sandbox verify` checks most of them.
   with no `cap_add`, `no-new-privileges`, entrypoint, mounts and network all
   come from `compose.yaml`. Never exec into it as root to run Claude.
 - claude has no network of its own: it joins `claude-net`'s namespace, which
-  is only on the `internal` network and whose firewall allows only the proxy.
+  is only on the `internal` network and whose firewall allows only the proxy
+  port and `SERVICE_PORTS` (validated by `sandbox-init`, failing closed).
+- The `internal` network has no route out and no host address
+  (`gateway_mode_ipv4: isolated`), so the ports claude may reach there lead
+  only to the sandbox's own containers.
+- Project services can be driven by claude, so they count as part of the
+  sandbox: only on `internal`, no host paths, devices, added privileges or
+  host namespaces. The override is the user's, on the host; never read it
+  from the project. `verify` checks each service's container.
 - Only `PROJECT_DIR` is mounted into the claude container: never this repo,
   `instances/`, the Docker socket, `~/.ssh` or host credentials.
 - `.git` and `.claude-sandbox` are read-only mount points inside the container.

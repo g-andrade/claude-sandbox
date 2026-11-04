@@ -102,9 +102,28 @@ instance_var() {
   sed -n "s/^$1=//p" "$INSTANCE_DIR/instance.env"
 }
 
+# SERVICE_PORTS as compose reads it: the last definition, without quotes,
+# spaces or a trailing comment.
+service_ports() {
+  instance_var SERVICE_PORTS | tail -n 1 | sed 's/[[:space:]]#.*//' | tr -d " \"'"
+}
+
+# The project's services, if any, are in a compose override next to
+# instance.env: written on the host, out of the sandbox's reach.
+override_file() {
+  printf '%s' "$INSTANCE_DIR/compose.override.yaml"
+}
+
 compose() {
+  local files=(--file "$TEMPLATE/compose.yaml")
+  [[ ! -f $(override_file) ]] || files+=(--file "$(override_file)")
   HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose --project-name "cs-$ID" \
-    --file "$TEMPLATE/compose.yaml" --env-file "$TEMPLATE/.env" --env-file "$INSTANCE_DIR/instance.env" "$@"
+    "${files[@]}" --env-file "$TEMPLATE/.env" --env-file "$INSTANCE_DIR/instance.env" "$@"
+}
+
+# The project's services: what the override adds to compose.yaml's.
+project_services() {
+  compose config --services | grep -vxE 'claude|claude-net|proxy|devport' || true
 }
 
 build_shared_images() {
@@ -159,6 +178,17 @@ INSTANCE_ID=$ID
 # reachable from your LAN, e.g. a phone. Apply changes with: claude-sandbox up
 DEV_PORT=$port
 DEV_BIND=127.0.0.1
+
+# Memory and CPUs for the claude container.
+#MEM_LIMIT=8g
+#CPUS=4
+
+# The project's own services (databases, ...), if any, are defined in
+# compose.override.yaml next to this file (see the README). SERVICE_PORTS: the
+# ports claude may reach on them, comma-separated. SERVICE_HOSTS: their names,
+# which bypass the proxy (NO_PROXY).
+#SERVICE_PORTS=5432
+#SERVICE_HOSTS=postgres
 EOF
   domains <(default_allowlist) >"$INSTANCE_DIR/allowlist.approved.txt"
   default_dockerfile >"$INSTANCE_DIR/Dockerfile.approved"
@@ -227,6 +257,9 @@ start() {
   resolve_project
   prepare_project
   [[ -f $INSTANCE_DIR/instance.env ]] || create_instance
+  # sandbox-init checks it too, and fails closed; this gives a clearer error.
+  [[ $(service_ports) =~ ^([0-9]+(,[0-9]+)*)?$ ]] ||
+    die "SERVICE_PORTS in $INSTANCE_DIR/instance.env must be port numbers separated by commas"
   local allowlist_changed=false
   approve_allowlist && allowlist_changed=true
   approve_dockerfile || true
@@ -252,12 +285,49 @@ check() {
   local user=(--user nobody)
   [[ $service != claude ]] || user=()
   if compose exec -T "${user[@]}" "$service" sh -c "$*" >/dev/null 2>&1; then result=pass; else result=fail; fi
+  report "$expect" "$desc" "$result"
+}
+
+# Like check, for a command run on the host.
+host_check() {
+  local expect=$1 desc=$2 result
+  shift 2
+  if "$@" >/dev/null 2>&1; then result=pass; else result=fail; fi
+  report "$expect" "$desc" "$result"
+}
+
+report() {
+  local expect=$1 desc=$2 result=$3
   if [[ $result == "$expect" ]]; then
     printf '  ok    %s\n' "$desc"
   else
     printf '  FAIL  %s\n' "$desc"
     failures=$((failures + 1))
   fi
+}
+
+# The host has no address on the internal network, so the ports claude may
+# reach there lead only to the sandbox's containers.
+host_off_internal() {
+  local net addrs
+  net=$(docker network inspect -f '{{.Id}}' "cs-${ID}_internal") || return 1
+  addrs=$(ip -4 -o addr show dev "br-${net:0:12}") || return 1
+  [[ -z $addrs ]]
+}
+
+# A project service's container is on the internal network and no other.
+service_internal_only() {
+  local networks
+  networks=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' "$1") || return 1
+  [[ $networks == "cs-${ID}_internal " ]]
+}
+
+# ...and gets nothing of the host: claude can drive a service (a database
+# superuser can run commands), so whatever it can reach, claude can too.
+service_no_host_access() {
+  local config
+  config=$(docker inspect -f '{{.HostConfig.Privileged}} {{len .HostConfig.CapAdd}} {{len .HostConfig.Devices}} pid={{.HostConfig.PidMode}} ipc={{.HostConfig.IpcMode}} userns={{.HostConfig.UsernsMode}} uts={{.HostConfig.UTSMode}} mounts={{range .Mounts}}{{.Type}},{{end}}' "$1") || return 1
+  [[ $config == "false 0 0 "* && $config != *=host* && $config != *bind,* ]]
 }
 
 verify() {
@@ -274,6 +344,13 @@ verify() {
   check fail "direct HTTPS to 1.1.1.1 blocked" claude 'curl -sS -o /dev/null -m 5 --noproxy "*" https://1.1.1.1'
   check fail "external DNS resolution blocked" claude 'getent hosts example.com'
   check pass "proxy resolvable by name" claude 'getent hosts proxy'
+  local port
+  for port in $(service_ports | tr , ' '); do
+    # Refused by the proxy's container (curl exit 7), not dropped by claude's
+    # firewall (28): the port is let through.
+    check pass "service port $port let through" claude \
+      "curl -sS -o /dev/null -m 3 --noproxy '*' http://proxy:$port; [ \$? -eq 7 ]"
+  done
 
   echo "claude container (privileges and read-only paths):"
   # shellcheck disable=SC2016 # expands inside the container
@@ -293,6 +370,18 @@ verify() {
   check pass "proxy: TCP 443 to public IPs allowed" proxy 'socat -T5 /dev/null TCP:1.1.1.1:443,connect-timeout=5'
   check fail "proxy: other ports blocked (TCP 53)" proxy 'socat -T5 /dev/null TCP:1.1.1.1:53,connect-timeout=5'
   check fail "devport: internet blocked" devport 'socat -T5 /dev/null TCP:1.1.1.1:443,connect-timeout=5'
+  host_check pass "internal network: the host has no address on it" host_off_internal
+
+  local services svc cid
+  mapfile -t services < <(project_services)
+  if ((${#services[@]})); then
+    echo "project services ($(override_file)):"
+    for svc in "${services[@]}"; do
+      cid=$(compose ps -q "$svc")
+      host_check pass "$svc: on the internal network only" service_internal_only "$cid"
+      host_check pass "$svc: no host paths, devices, added privileges or host namespaces" service_no_host_access "$cid"
+    done
+  fi
 
   if ((failures)); then
     echo "$failures check(s) failed."
@@ -303,6 +392,8 @@ verify() {
 
 info() {
   require_instance
+  local services_note=" (none: create it to add some)"
+  [[ ! -f $(override_file) ]] || services_note=" ($(project_services | paste -sd ' ' -))"
   cat <<EOF
 Project:    $PROJECT_DIR
 Sandbox:    $ID
@@ -311,6 +402,7 @@ Dev server: http://$(instance_var DEV_BIND):$(instance_var DEV_PORT) -> port 517
 Toolchain:  $PROJECT_DIR/.claude-sandbox/Dockerfile
 Allowlists: $TEMPLATE/proxy/allowlist.txt
             $PROJECT_DIR/.claude-sandbox/allowlist.txt
+Services:   $(override_file)$services_note
 EOF
 }
 
@@ -331,7 +423,9 @@ list() {
 
 remove() {
   if [[ $# -gt 0 ]]; then select_instance "$1"; else require_instance; fi
-  confirm "Delete sandbox $ID, including its home directory and Claude's config?" || exit 1
+  local what="its home directory and Claude's config"
+  [[ ! -f $(override_file) ]] || what+=", its services' volumes (not external ones) and $(override_file)"
+  confirm "Delete sandbox $ID, including $what?" || exit 1
   compose --progress quiet down --volumes --remove-orphans
   docker image rm "claude-sandbox-claude:$ID" "claude-sandbox-toolchain:$ID" >/dev/null 2>&1 || true
   rm -rf -- "$INSTANCE_DIR"

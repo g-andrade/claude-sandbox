@@ -1,6 +1,9 @@
 # One sandbox instance. `claude-sandbox` sets the compose project name per project,
-# HOST_UID/HOST_GID, and PROJECT_DIR, INSTANCE_DIR, INSTANCE_ID, DEV_PORT and
-# DEV_BIND from instances/<id>/instance.env.
+# HOST_UID/HOST_GID, and the variables in instances/<id>/instance.env:
+# PROJECT_DIR, INSTANCE_DIR, INSTANCE_ID, DEV_PORT, DEV_BIND, and optionally
+# MEM_LIMIT, CPUS, SERVICE_PORTS and SERVICE_HOSTS. A project's own services
+# (databases, ...) come from instances/<id>/compose.override.yaml, when it
+# exists, and join the internal network only.
 #
 #   claude     -> the project's image (any base); runs Claude. Untrusted: its
 #                 user, capabilities and network are all fixed here.
@@ -51,8 +54,9 @@ services:
       HTTP_PROXY: http://proxy:3128
       https_proxy: http://proxy:3128
       http_proxy: http://proxy:3128
-      NO_PROXY: localhost,127.0.0.1
-      no_proxy: localhost,127.0.0.1
+      # Project services are reached directly, not through the proxy.
+      NO_PROXY: localhost,127.0.0.1${SERVICE_HOSTS:+,${SERVICE_HOSTS}}
+      no_proxy: localhost,127.0.0.1${SERVICE_HOSTS:+,${SERVICE_HOSTS}}
       DISABLE_AUTOUPDATER: "1"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
       # Passed through from .env only when set there.
@@ -81,8 +85,8 @@ services:
       - /tmp
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    mem_limit: 8g
-    cpus: 4
+    mem_limit: ${MEM_LIMIT:-8g}
+    cpus: ${CPUS:-4}
     pids_limit: 2048
 
   claude-net:
@@ -90,6 +94,10 @@ services:
     hostname: sandbox
     entrypoint: ["sandbox-init", "claude", "nobody"]
     command: ["sleep", "infinity"]
+    environment:
+      # Ports of the project's services, which claude may reach on the
+      # internal network besides the proxy's.
+      SERVICE_PORTS: ${SERVICE_PORTS:-}
     networks: [internal]
     mem_limit: 32m
     pids_limit: 16
@@ -126,6 +134,10 @@ networks:
   internal:
     internal: true
     enable_ipv6: false
+    driver_opts:
+      # No address for the host on this network (Docker 28+), so the ports
+      # claude may reach here lead only to the sandbox's containers.
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
   egress:
     enable_ipv6: false
 
