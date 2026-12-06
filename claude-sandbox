@@ -116,10 +116,22 @@ override_file() {
   printf '%s' "$INSTANCE_DIR/compose.override.yaml"
 }
 
+# Your git identity, for Claude's commits, as variables compose.yaml passes
+# through. Only user.name and user.email: a global git config can also hold
+# credential helpers, included files and commands. Nothing when either is unset.
+git_identity() {
+  local name email
+  name=$(git config --global --get user.name) || return 0
+  email=$(git config --global --get user.email) || return 0
+  printf '%s\n' "GIT_AUTHOR_NAME=$name" "GIT_COMMITTER_NAME=$name" \
+    "GIT_AUTHOR_EMAIL=$email" "GIT_COMMITTER_EMAIL=$email"
+}
+
 compose() {
-  local files=(--file "$TEMPLATE/compose.yaml")
+  local files=(--file "$TEMPLATE/compose.yaml") identity
   [[ ! -f $(override_file) ]] || files+=(--file "$(override_file)")
-  HOST_UID=$(id -u) HOST_GID=$(id -g) docker compose --project-name "cs-$ID" \
+  mapfile -t identity < <(git_identity)
+  env HOST_UID="$(id -u)" HOST_GID="$(id -g)" "${identity[@]}" docker compose --project-name "cs-$ID" \
     "${files[@]}" --env-file "$TEMPLATE/.env" --env-file "$INSTANCE_DIR/instance.env" "$@"
 }
 

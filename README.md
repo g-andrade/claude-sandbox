@@ -126,10 +126,10 @@ git merge claude/sandbox
 ```
 
 Claude sees your branches but not your checkout's uncommitted changes. To
-give it your latest work, commit it, then ask Claude to merge or rebase. Set
-your git identity in the sandbox once (its home directory persists):
-`claude-sandbox shell`, then `git config --global user.name ...` and
-`user.email`.
+give it your latest work, commit it, then ask Claude to merge or rebase.
+Commits use the `user.name` and `user.email` from your global git config,
+copied in on each start. Nothing else from your git config is: it can hold
+credential helpers, included files and commands.
 
 **Why not just mount `.git` writable?** Git on the host runs commands that a
 git directory configures: `core.fsmonitor` on every `git status`, hooks, and
