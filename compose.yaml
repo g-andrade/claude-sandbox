@@ -57,28 +57,90 @@ services:
       # Project services are reached directly, not through the proxy.
       NO_PROXY: localhost,127.0.0.1${SERVICE_HOSTS:+,${SERVICE_HOSTS}}
       no_proxy: localhost,127.0.0.1${SERVICE_HOSTS:+,${SERVICE_HOSTS}}
+      # Automatic gc and maintenance write to the project .git's top level,
+      # which is read-only here. Command-line level config, sandbox only.
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: gc.auto
+      GIT_CONFIG_VALUE_0: "0"
+      GIT_CONFIG_KEY_1: maintenance.auto
+      GIT_CONFIG_VALUE_1: "false"
       DISABLE_AUTOUPDATER: "1"
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
       # Passed through from .env only when set there.
       CLAUDE_CODE_OAUTH_TOKEN:
       ANTHROPIC_API_KEY:
     volumes:
+      # Claude's worktree of the project (see ensure_worktree), not the
+      # project's own checkout, which isn't mounted.
       - type: bind
-        source: ${PROJECT_DIR:?}
+        source: ${INSTANCE_DIR:?}/${INSTANCE_ID:?}
         target: /workspace
-      # Read-only overlays. .claude-sandbox holds the project's allowlist and
-      # toolchain. All of .git, because git on the host executes what's in it
-      # (config can set core.fsmonitor, hooks run on commit); overlaying only
-      # config/hooks isn't enough, since .git itself could then be renamed
-      # and replaced. Being mount points, neither can be renamed or deleted.
+      # Its .git file, pointing at /repo/.git/worktrees/<id>. Read-only, and as
+      # a mount point it can't be replaced.
       - type: bind
-        source: ${PROJECT_DIR}/.claude-sandbox
-        target: /workspace/.claude-sandbox
-        read_only: true
-      - type: bind
-        source: ${PROJECT_DIR}/.git
+        source: ${INSTANCE_DIR}/${INSTANCE_ID}/.git
         target: /workspace/.git
         read_only: true
+      # The project's allowlist and toolchain, read-only (same reasons).
+      - type: bind
+        source: ${PROJECT_DIR:?}/.claude-sandbox
+        target: /workspace/.claude-sandbox
+        read_only: true
+      # The project's .git, assembled on the sandbox's own top level (the
+      # /repo/.git tmpfs below). Git on the host runs what .git configures
+      # (core.fsmonitor on every `git status`, hooks, and more), and writing
+      # almost anywhere in it reaches that: config, hooks, modules/
+      # (submodules' own config), or a top-level commondir, which points git at
+      # another config and hooks. So only what a commit on claude/* writes is
+      # writable: objects (but not objects/info, where alternates would make
+      # host git read objects from any path), claude/* refs and their logs,
+      # and the worktree's own git directory (index, HEAD, COMMIT_EDITMSG).
+      # Lock files and anything else written at the top level stay in the
+      # tmpfs. Docker mounts parents before children.
+      - type: bind
+        source: ${PROJECT_DIR}/.git/config
+        target: /repo/.git/config
+        read_only: true
+      - type: bind
+        source: ${PROJECT_DIR}/.git/HEAD
+        target: /repo/.git/HEAD
+        read_only: true
+      - type: bind
+        source: ${PROJECT_DIR}/.git/packed-refs
+        target: /repo/.git/packed-refs
+        read_only: true
+      - type: bind
+        source: ${PROJECT_DIR}/.git/hooks
+        target: /repo/.git/hooks
+        read_only: true
+      - type: bind
+        source: ${PROJECT_DIR}/.git/info
+        target: /repo/.git/info
+        read_only: true
+      - type: bind
+        source: ${PROJECT_DIR}/.git/refs
+        target: /repo/.git/refs
+        read_only: true
+      - type: bind
+        source: ${PROJECT_DIR}/.git/refs/heads/claude
+        target: /repo/.git/refs/heads/claude
+      - type: bind
+        source: ${PROJECT_DIR}/.git/logs
+        target: /repo/.git/logs
+        read_only: true
+      - type: bind
+        source: ${PROJECT_DIR}/.git/logs/refs/heads/claude
+        target: /repo/.git/logs/refs/heads/claude
+      - type: bind
+        source: ${PROJECT_DIR}/.git/objects
+        target: /repo/.git/objects
+      - type: bind
+        source: ${PROJECT_DIR}/.git/objects/info
+        target: /repo/.git/objects/info
+        read_only: true
+      - type: bind
+        source: ${PROJECT_DIR}/.git/worktrees/${INSTANCE_ID}
+        target: /repo/.git/worktrees/${INSTANCE_ID}
       # Claude's config and history, and dependency caches.
       - home:/home/sandbox
     tmpfs:
@@ -87,6 +149,9 @@ services:
       # the workspace and home are writable and executable anyway. This is the
       # container's own tmpfs, not the host's /tmp.
       - /tmp:exec
+      # The top level of the project's .git as the sandbox sees it (see the
+      # volumes above): the sandbox's own, gone when the container stops.
+      - /repo/.git:uid=${HOST_UID},gid=${HOST_GID},mode=0700
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: ${MEM_LIMIT:-8g}

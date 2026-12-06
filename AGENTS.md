@@ -26,8 +26,10 @@ and manages one instance per project. See README.md for the user-facing view.
   the files they COPY are sent.
 - `instances/<id>/`: per-project state (gitignored): `instance.env`, the
   approved copies `allowlist.approved.txt` and `Dockerfile.approved`,
-  `image.stamp` (what the project's image was last built from) and,
-  optionally, `compose.override.yaml` (the project's services).
+  `image.stamp` (what the project's image was last built from),
+  optionally `compose.override.yaml` (the project's services), and `<id>/`,
+  Claude's worktree of the project (its git directory is the project's
+  `.git/worktrees/<id>`).
 - `.env`: shared secrets (gitignored). `.env.example` is its template.
 - `.github/workflows/shellcheck.yml`: CI, runs the shellcheck command below.
 
@@ -49,11 +51,28 @@ Every change must keep these true. `claude-sandbox verify` checks most of them.
   sandbox: only on `internal`, no host paths, devices, added privileges or
   host namespaces. The override is the user's, on the host; never read it
   from the project. `verify` checks each service's container.
-- Only `PROJECT_DIR` is mounted into the claude container: never this repo,
-  `instances/`, the Docker socket, `~/.ssh` or host credentials.
-- `.git` and `.claude-sandbox` are read-only mount points inside the container.
-  Overlaying only parts of `.git` isn't enough (`.git` could be renamed and
-  replaced). `.claude-sandbox` and the files in it must not be symlinks.
+- The claude container gets only Claude's worktree, the project's
+  `.claude-sandbox` and parts of its `.git` (below): never the project's own
+  checkout, this repo, the rest of `instances/`, the Docker socket, `~/.ssh` or
+  host credentials.
+- `.claude-sandbox` is a read-only mount point inside the container; it and
+  the files in it must not be symlinks.
+- Git on the host runs what a git directory configures (`core.fsmonitor` on
+  every `git status`, hooks, and more), and almost any write to one reaches
+  that: `config`, `hooks`, `modules/`, or a new top-level `commondir`, which
+  points git at another config and hooks. So:
+  - The project's `.git` top level in the sandbox is a tmpfs. Only these are
+    mounted writable: `objects` (with `objects/info` read-only: alternates),
+    `refs/heads/claude`, `logs/refs/heads/claude` and `worktrees/<id>`.
+    Everything else mounted from `.git` is read-only. Keep this list minimal.
+  - `worktrees/<id>` is the sandbox's: claude-sandbox never runs git with it
+    as the git directory (e.g. in the worktree, or `git worktree remove`).
+    Host git in the project ignores it (its `commondir` and config apply only
+    to git run in the worktree).
+  - The worktree's `.git` file is a read-only mount point and points at
+    `/repo/.git`, which doesn't exist on the host, so host git run in the
+    worktree by mistake stops. Nested repositories Claude creates in the
+    worktree aren't covered; the README says not to run git there.
 - The sandbox only uses the approved copies of `.claude-sandbox/allowlist.txt` and
   `.claude-sandbox/Dockerfile` in `instances/<id>/`, which change only after an
   interactive approval on the host. Allowlist entries need at least two

@@ -26,8 +26,10 @@ claude ────────────────────────�
 - **claude** runs the project's own image: any base with a shell and apt, apk or
   dnf (Debian, Ubuntu, Alpine, Fedora, ...), with Claude Code added on top. The
   image is untrusted. Claude runs as your UID with no capabilities, set by
-  `compose.yaml`, not the image. The only thing mounted is the project, at
-  `/workspace`; `.git` and `.claude-sandbox/` are read-only inside.
+  `compose.yaml`, not the image. It works in its own git worktree of the
+  project, at `/workspace`, and can commit only to `claude/*` branches; see
+  [Git](#git). Your checkout isn't mounted, and `.claude-sandbox/` is
+  read-only inside.
 - **claude-net** is a small trusted container that owns claude's network
   namespace: only on an internal Docker network (no route out, no external
   DNS), with a firewall that lets it reach the proxy and nothing else.
@@ -67,8 +69,8 @@ From inside a project:
 | `claude-sandbox verify` | Check that allowed traffic works and everything else is blocked |
 | `claude-sandbox logs` | Follow the proxy log (every allowed and denied request) |
 | `claude-sandbox reload` | Apply allowlist changes |
-| `claude-sandbox info` | Settings file, dev server URL, toolchain, allowlist and services paths |
-| `claude-sandbox down` / `rm` | Stop / delete the sandbox (`rm` also deletes its home directory and services' volumes) |
+| `claude-sandbox info` | Settings file, worktree, dev server URL, toolchain, allowlist and services paths |
+| `claude-sandbox down` / `rm` | Stop / delete the sandbox (`rm` also deletes its home directory, worktree and services' volumes; `claude/` branches stay) |
 
 From anywhere: `claude-sandbox list`, `claude-sandbox rm <id>`, `claude-sandbox rebuild` (updates
 Claude Code and base images; each sandbox rebuilds on its next start).
@@ -84,7 +86,7 @@ diff and asks before applying it.
 **`.claude-sandbox/Dockerfile`** picks the toolchain. Often it's one line:
 
 ```dockerfile
-FROM hexpm/elixir:1.20.4-erlang-28.5.0.8-debian-bookworm-20261005-slim
+FROM hexpm/elixir:1.20.4-erlang-28.5.0.8-debian-trixie-20261027-slim
 # or: FROM python:3.13-slim / FROM node:24-trixie-slim / FROM erlang:28-alpine
 ```
 
@@ -111,15 +113,67 @@ restarts.
 
 ## Git
 
-`.git` is read-only inside the sandbox. Claude can read history, status and
-diffs, but can't commit, branch or stash, so you commit on the host after
-reviewing. Git on the host executes things in `.git` (config such as
-`core.fsmonitor`, hooks), so a writable `.git` would be a way out of the
-sandbox. Protecting only `config` and `hooks` isn't enough, because `.git`
-itself could then be renamed and replaced.
+Claude works in a [linked worktree](https://git-scm.com/docs/git-worktree)
+of the project, created on first start in the sandbox's instance directory
+(`claude-sandbox info` shows where), on the branch `claude/sandbox`. It can
+commit, and create, switch and delete branches under `claude/`. Its commits
+land in your repository straight away; review and merge them from your
+checkout:
 
-The project must be a git repository. `claude-sandbox` offers to run `git init`
-on the host if it isn't one.
+```sh
+git log -p main..claude/sandbox
+git merge claude/sandbox
+```
+
+Claude sees your branches but not your checkout's uncommitted changes. To
+give it your latest work, commit it, then ask Claude to merge or rebase. Set
+your git identity in the sandbox once (its home directory persists):
+`claude-sandbox shell`, then `git config --global user.name ...` and
+`user.email`.
+
+**Why not just mount `.git` writable?** Git on the host runs commands that a
+git directory configures: `core.fsmonitor` on every `git status`, hooks, and
+more. Shell prompts that show git status run it on every prompt, and editors
+when they open a project. Almost any write to `.git` reaches that: `config`
+and `hooks`, but also `modules/` (submodules' own config) or a new top-level
+`commondir`, which points git at another config and hooks. So the sandbox
+sees your `.git` with its top level replaced by a throwaway one (lock files
+and anything else written there are gone when it stops), and only these
+writable:
+
+- `objects` (except `objects/info`), for new commits
+- `refs/heads/claude` and `logs/refs/heads/claude`, for its branches
+- `.git/worktrees/<id>`, the worktree's own git directory (index, HEAD)
+
+`claude-sandbox verify` checks these. What Claude can still do is data, not
+code: write git objects and `claude/*` branches, which your git reads like
+anything fetched from a remote.
+
+> [!WARNING]
+> **Don't run git in the worktree on the host**, nor open it in an editor
+> with git integration, nor `cd` into it with a git-aware prompt. Everything
+> in it, and its git directory `.git/worktrees/<id>`, is the sandbox's. Its
+> `.git` file points at a path that exists only inside the sandbox, so git
+> run at its top level stops with "not a git repository". A repository
+> Claude creates further down (`some/dir/.git`) would work, though, with
+> config Claude wrote. Look at its files with ordinary tools (`less`,
+> `diff -r`), or through git from your checkout once committed.
+
+Limits:
+
+- `git stash` and tags don't work: their refs are outside `claude/`. Use a
+  work-in-progress commit or a branch.
+- Git's config is read-only, so `git branch -D` warns that it couldn't remove
+  the branch's config section (the branch is still deleted).
+- With git older than about 2.47 inside the sandbox (Debian bookworm has
+  2.39), deleting a branch fails: that git rewrites `packed-refs`, which is
+  read-only. Elixir images come in `-debian-trixie-` variants too.
+- Shallow clones and the reftable ref format aren't supported.
+- `claude-sandbox rm` deletes the worktree, uncommitted changes included. The
+  `claude/` branches stay.
+
+The project must be a git repository with at least one commit.
+`claude-sandbox` offers to run `git init` on the host if it isn't one.
 
 ## Dev server
 
@@ -189,8 +243,9 @@ SERVICE_HOSTS=postgres
 - Running the project's code on the host (npm scripts, tests, the dev server)
   runs code Claude may have written outside the sandbox. Run it inside with
   `claude-sandbox shell` instead.
-- Git repositories Claude creates inside the project (a nested `.git`) aren't
-  protected. Don't run git, or an editor's git integration, in them on the host.
+- Git on the host, run in Claude's worktree or in a repository Claude
+  created, runs config Claude may have written (see [Git](#git)). Git in your
+  own checkout doesn't.
 - `/login` doesn't work inside, since its OAuth domains aren't allowlisted. Use
   `setup-token` or an API key.
 - Approvals need a terminal. That stops anything inside the sandbox, not a

@@ -6,6 +6,8 @@ set -euo pipefail
 TEMPLATE=$(dirname "$(readlink -f "$0")")
 INSTANCES=$TEMPLATE/instances
 SHARED_IMAGES=(claude-sandbox-proxy claude-sandbox-cli)
+# The branch Claude's worktree starts on. Claude may make others under claude/.
+BRANCH=claude/sandbox
 
 usage() {
   cat <<'EOF'
@@ -24,7 +26,7 @@ Run inside a project (a git repository). Each project gets its own sandbox.
   info           Show this project's sandbox settings
   list           List all sandboxes
   rm [id]        Delete this project's sandbox, or the one with the given id,
-                 including its home directory
+                 including its home directory and worktree (not its branches)
   build          Build the shared images (done automatically on first use)
   rebuild        Rebuild all images from fresh bases (updates Claude Code)
 EOF
@@ -66,7 +68,7 @@ default_dockerfile() {
 # sandbox; changes need your approval and apply on the next `claude-sandbox up`.
 #
 # For example:
-#   FROM hexpm/elixir:1.20.4-erlang-28.5.0.8-debian-bookworm-20261005-slim
+#   FROM hexpm/elixir:1.20.4-erlang-28.5.0.8-debian-trixie-20261027-slim
 #   FROM python:3.13-slim
 #   FROM node:24-trixie-slim
 FROM debian:trixie-slim
@@ -195,17 +197,26 @@ EOF
   echo "Created sandbox $ID for $PROJECT_DIR (dev port $port)."
 }
 
-# Creates what the read-only overlays in compose.yaml need on the host.
+# Creates what the mounts in compose.yaml need in the project.
 prepare_project() {
   if [[ -f $PROJECT_DIR/.git ]]; then
     die "git worktrees and submodule checkouts aren't supported: their git directory is outside the project"
   fi
   if [[ ! -d $PROJECT_DIR/.git ]]; then
-    echo "$PROJECT_DIR isn't a git repository. The sandbox needs one, created on the"
-    echo "host: inside the sandbox .git is read-only, since host git executes its contents."
+    echo "$PROJECT_DIR isn't a git repository. The sandbox needs one."
     confirm "Run git init there now?" || die "aborted"
     git -C "$PROJECT_DIR" init -q
   fi
+  git -C "$PROJECT_DIR" rev-parse -q --verify HEAD >/dev/null ||
+    die "$PROJECT_DIR has no commits yet; Claude works on a branch made from one (e.g.: git commit --allow-empty -m init)"
+  # compose.yaml mounts the parts of .git a commit needs, as the files backend
+  # lays them out, and nothing for shallow history.
+  [[ $(git -C "$PROJECT_DIR" rev-parse --show-ref-format 2>/dev/null || echo files) == files ]] ||
+    die "$PROJECT_DIR uses the reftable ref format; the sandbox supports only the files format"
+  [[ $(git -C "$PROJECT_DIR" rev-parse --is-shallow-repository) == false ]] ||
+    die "$PROJECT_DIR is a shallow clone; fetch its full history first (git fetch --unshallow)"
+  ! git -C "$PROJECT_DIR" show-ref -q --verify refs/heads/claude ||
+    die "$PROJECT_DIR has a branch named claude; rename it, since the sandbox's branches go under claude/"
   # A symlink here would let a cloned repo mount or show any host path.
   local path
   for path in .claude-sandbox .claude-sandbox/allowlist.txt .claude-sandbox/Dockerfile; do
@@ -214,6 +225,41 @@ prepare_project() {
   mkdir -p "$PROJECT_DIR/.claude-sandbox"
   [[ -e $PROJECT_DIR/.claude-sandbox/allowlist.txt ]] || default_allowlist >"$PROJECT_DIR/.claude-sandbox/allowlist.txt"
   [[ -e $PROJECT_DIR/.claude-sandbox/Dockerfile ]] || default_dockerfile >"$PROJECT_DIR/.claude-sandbox/Dockerfile"
+}
+
+# Claude works in a linked worktree of the project, in the instance directory,
+# on claude/* branches. Its .git file points at /repo/.git, where compose.yaml
+# mounts the project's .git, writable only where a commit on claude/* writes.
+# What's in the worktree is the sandbox's: the host never runs git in it.
+worktree_dir() {
+  printf '%s' "$INSTANCE_DIR/$ID"
+}
+
+ensure_worktree() {
+  local wt git=$PROJECT_DIR/.git
+  wt=$(worktree_dir)
+  if [[ ! -f $wt/.git || -L $wt/.git ]]; then
+    [[ ! -e $wt && ! -L $wt ]] || die "$wt exists but isn't the sandbox's worktree; move it away"
+    # Left behind if the worktree was deleted by hand. Locked, so prune skips it.
+    rm -rf -- "${git:?}/worktrees/$ID"
+    # --lock: a `git worktree prune` inside the sandbox, where the worktree's
+    # host path doesn't exist, would otherwise delete its git directory.
+    if git -C "$PROJECT_DIR" show-ref -q --verify "refs/heads/$BRANCH"; then
+      git -C "$PROJECT_DIR" worktree add -q --lock --reason claude-sandbox "$wt" "$BRANCH"
+    else
+      git -C "$PROJECT_DIR" worktree add -q --lock --reason claude-sandbox -b "$BRANCH" "$wt"
+    fi
+    [[ -d $git/worktrees/$ID ]] || die "git named the worktree's git directory something other than $ID"
+    echo "Created Claude's worktree, on branch $BRANCH: $wt"
+  fi
+  # The project's .git as the sandbox sees it. On the host this path doesn't
+  # exist, so git run there by mistake stops instead of reading the sandbox's
+  # files. Rewritten on each start, in place (it's bind-mounted).
+  printf 'gitdir: /repo/.git/worktrees/%s\n' "$ID" >"$wt/.git"
+  # Sources of compose.yaml's mounts. An empty packed-refs means no packed refs.
+  mkdir -p "$git/hooks" "$git/info" "$git/objects/info" "$git/refs/heads/claude" \
+    "$git/logs/refs/heads/claude" "$wt/.claude-sandbox"
+  [[ -e $git/packed-refs ]] || : >"$git/packed-refs"
 }
 
 # Domains from an allowlist file: comments and blank lines dropped, sorted.
@@ -257,6 +303,7 @@ start() {
   resolve_project
   prepare_project
   [[ -f $INSTANCE_DIR/instance.env ]] || create_instance
+  ensure_worktree
   # sandbox-init checks it too, and fails closed; this gives a clearer error.
   [[ $(service_ports) =~ ^([0-9]+(,[0-9]+)*)?$ ]] ||
     die "SERVICE_PORTS in $INSTANCE_DIR/instance.env must be port numbers separated by commas"
@@ -352,15 +399,27 @@ verify() {
       "curl -sS -o /dev/null -m 3 --noproxy '*' http://proxy:$port; [ \$? -eq 7 ]"
   done
 
-  echo "claude container (privileges and read-only paths):"
+  echo "claude container (privileges and mounts):"
   # shellcheck disable=SC2016 # expands inside the container
   check pass "Claude runs as your user, not root" claude '[ "$(id -u)" != 0 ]'
   check pass "Claude has no capabilities" claude \
     'grep -qE "^CapEff:[[:space:]]+0+$" /proc/self/status && grep -qE "^CapBnd:[[:space:]]+0+$" /proc/self/status'
   check fail ".claude-sandbox not writable" claude 'touch /workspace/.claude-sandbox/x && rm /workspace/.claude-sandbox/x'
-  check fail ".git not writable" claude 'touch /workspace/.git/x && rm /workspace/.git/x'
-  check pass ".git is a mount point (can't be replaced)" claude \
+
+  echo "claude container (git):"
+  check pass "git works in the worktree" claude 'git rev-parse -q --verify HEAD'
+  check pass "the worktree's .git is a read-only mount point (can't be replaced)" claude \
     'grep -qE "^([^ ]+ ){4}/workspace/\.git ro[, ]" /proc/self/mountinfo'
+  check pass "project .git: top level is the sandbox's own tmpfs" claude \
+    'grep -qE "^([^ ]+ ){4}/repo/\.git .* - tmpfs " /proc/self/mountinfo'
+  # shellcheck disable=SC2016 # expands inside the container
+  check pass "project .git: config, HEAD, packed-refs, hooks, info, refs, logs, objects/info are read-only mount points" claude \
+    'for p in config HEAD packed-refs hooks info refs logs objects/info; do grep -qE "^([^ ]+ ){4}/repo/\.git/$p ro[, ]" /proc/self/mountinfo || exit 1; done'
+  # A real write: BusyBox's [ -w ] ignores read-only mounts.
+  check fail "project .git: branches outside claude/ not writable" claude \
+    'touch /repo/.git/refs/heads/.verify && rm /repo/.git/refs/heads/.verify'
+  check pass "project .git: objects, claude/* refs and the worktree's git directory are writable mount points" claude \
+    "for p in objects refs/heads/claude logs/refs/heads/claude worktrees/$ID; do grep -qE \"^([^ ]+ ){4}/repo/\\.git/\$p rw[, ]\" /proc/self/mountinfo || exit 1; done"
 
   echo "firewalls:"
   # Dropped packets time out (curl exit 28); without the firewall the closed
@@ -397,6 +456,8 @@ info() {
   cat <<EOF
 Project:    $PROJECT_DIR
 Sandbox:    $ID
+Worktree:   $(worktree_dir) (Claude's; don't run git in it)
+Branches:   claude/*, starting on $BRANCH; review from the project
 Settings:   $INSTANCE_DIR/instance.env
 Dev server: http://$(instance_var DEV_BIND):$(instance_var DEV_PORT) -> port 5173 inside
 Toolchain:  $PROJECT_DIR/.claude-sandbox/Dockerfile
@@ -423,13 +484,17 @@ list() {
 
 remove() {
   if [[ $# -gt 0 ]]; then select_instance "$1"; else require_instance; fi
-  local what="its home directory and Claude's config"
+  local project what="its home directory, Claude's config and its worktree (uncommitted changes there; commits stay on the claude/ branches)"
+  project=$(instance_var PROJECT_DIR)
   [[ ! -f $(override_file) ]] || what+=", its services' volumes (not external ones) and $(override_file)"
   confirm "Delete sandbox $ID, including $what?" || exit 1
   compose --progress quiet down --volumes --remove-orphans
   docker image rm "claude-sandbox-claude:$ID" "claude-sandbox-toolchain:$ID" >/dev/null 2>&1 || true
   rm -rf -- "$INSTANCE_DIR"
-  echo "Deleted $ID. The project's .claude-sandbox/ directory was left in place."
+  # The worktree's git directory, removed without git: `git worktree remove`
+  # would run git in the worktree, and prune skips locked worktrees.
+  [[ ! -d $project/.git/worktrees/$ID ]] || rm -rf -- "${project:?}/.git/worktrees/$ID"
+  echo "Deleted $ID. The project's .claude-sandbox/ directory and claude/ branches were left in place."
 }
 
 [[ -f $TEMPLATE/.env ]] || install -m 600 "$TEMPLATE/.env.example" "$TEMPLATE/.env"
