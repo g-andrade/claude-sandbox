@@ -16,6 +16,11 @@ and manages one instance per project. See README.md for the user-facing view.
 - `claude/Dockerfile`, `claude/install-layer`: the sandbox layer, built on top
   of each project's toolchain image. Installs packages with apt, apk or dnf,
   copies in the Claude binary for the image's libc, adds the host user.
+- `claude/sandbox-policy.md`: what Claude in the sandbox should know (ask the
+  user instead of working around limits; git, dev server), installed as
+  Claude Code's managed CLAUDE.md, `/etc/claude-code/CLAUDE.md`. Keep it in
+  step with the sandbox's behaviour and commands. Not named CLAUDE.md here,
+  so agents working on this repo don't load it.
 - `cli/`: the `claude-sandbox-cli` image, holding the Claude Code binary for
   glibc and musl, downloaded and checksum-verified from the release channel.
 - `proxy/`: the trusted image (Alpine: Squid, socat, nftables) behind
@@ -87,6 +92,12 @@ Every change must keep these true. `claude-sandbox verify` checks most of them.
   closed (`set -eu`, so the container exits if rules don't load) and must
   never flush the ruleset, since Docker's DNS NAT rules share the namespace.
 - Don't add domains to `proxy/allowlist.txt` without the user's explicit OK.
+- The image's `/etc/claude-code` is the sandbox layer's: `claude/Dockerfile`
+  removes whatever the base image put there and installs only the policy
+  file, root's, so Claude can't add managed settings or change it.
+- Text from the sandbox shown on the host is filtered or escaped first: a
+  terminal interprets control sequences. `denied` prints only plain
+  `host[:port]` names from the proxy log.
 
 ## Working on this repo
 

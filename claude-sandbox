@@ -21,6 +21,10 @@ Run inside a project (a git repository). Each project gets its own sandbox.
   up             Start this project's sandbox, rebuilding its image if needed
   down           Stop it (its home directory, with Claude's config, is kept)
   reload         Apply allowlist changes (asks you to approve project changes)
+  allow <domain>...
+                 Add domains to this project's allowlist and apply them
+                 (.example.com also allows subdomains)
+  denied         List the hosts the proxy refused since it started
   verify         Check that allowed traffic works and everything else is blocked
   logs           Follow the proxy log (every allowed and denied request)
   info           Show this project's sandbox settings
@@ -161,11 +165,13 @@ build_claude_image() {
 }
 
 # Rebuilds this project's claude image when an input changed: the approved
-# toolchain, the sandbox layer, or the Claude CLI image.
+# toolchain, the sandbox layer (with Claude's instructions), or the Claude CLI
+# image.
 ensure_images() {
   docker image inspect "${SHARED_IMAGES[@]}" >/dev/null 2>&1 || build_shared_images
   local stamp=$INSTANCE_DIR/image.stamp inputs
-  inputs=$(cat "$INSTANCE_DIR/Dockerfile.approved" "$TEMPLATE/claude/Dockerfile" "$TEMPLATE/claude/install-layer" | sha256sum)
+  inputs=$(cat "$INSTANCE_DIR/Dockerfile.approved" "$TEMPLATE/claude/Dockerfile" "$TEMPLATE/claude/install-layer" \
+    "$TEMPLATE/claude/sandbox-policy.md" | sha256sum)
   inputs+=$(docker image inspect -f '{{.Id}}' claude-sandbox-cli)
   if [[ $(cat "$stamp" 2>/dev/null) != "$inputs" ]] || ! docker image inspect "claude-sandbox-claude:$ID" >/dev/null 2>&1; then
     build_claude_image
@@ -297,13 +303,55 @@ approve() {
   printf '%s\n' "$current" >"$approved"
 }
 
+# An allowlist entry. At least two labels, so "." or ".com" can't open up
+# everything.
+DOMAIN_RE='^\.?([a-z0-9-]+\.)+[a-z0-9-]+$'
+
 approve_allowlist() {
   local file=$PROJECT_DIR/.claude-sandbox/allowlist.txt current invalid
   current=$(domains "$file")
-  # Each entry needs at least two labels, so "." or ".com" can't open up everything.
-  invalid=$(grep -Eiv '^\.?([a-z0-9-]+\.)+[a-z0-9-]+$' <<<"$current" | grep -v '^$' || true)
+  invalid=$(grep -Eiv "$DOMAIN_RE" <<<"$current" | grep -v '^$' || true)
   [[ -z $invalid ]] || die "invalid entries in $file:"$'\n'"$invalid"
   approve "$file" "$current" "$INSTANCE_DIR/allowlist.approved.txt"
+}
+
+# Adds domains to the project's allowlist and approves them, since you typed
+# them, then reloads the proxy. Other changes to the file still need approval.
+allow() {
+  require_instance
+  (($#)) || die "usage: claude-sandbox allow <domain>... (.example.com also allows subdomains)"
+  local file=$PROJECT_DIR/.claude-sandbox/allowlist.txt approved=$INSTANCE_DIR/allowlist.approved.txt d new=()
+  [[ ! -L $PROJECT_DIR/.claude-sandbox && ! -L $file ]] || die "$file or its directory is a symlink"
+  for d in "$@"; do
+    d=${d,,}
+    [[ $d =~ $DOMAIN_RE ]] || die "not a domain: $d"
+    new+=("$d")
+  done
+  # Each on a line of its own.
+  [[ ! -s $file || -z $(tail -c 1 "$file") ]] || echo >>"$file"
+  for d in "${new[@]}"; do
+    domains "$file" | grep -qxF -- "$d" || printf '%s\n' "$d" >>"$file"
+  done
+  printf '%s\n' "$(domains <(cat "$approved"; printf '%s\n' "${new[@]}"))" >"$approved"
+  echo "Allowed: ${new[*]}"
+  reload_proxy
+}
+
+# Hosts the proxy refused since it started, most often refused first. The
+# names come from the sandbox, so only plain host[:port] names are shown.
+denied() {
+  require_instance
+  local refused
+  refused=$(compose logs --no-log-prefix proxy 2>/dev/null |
+    awk '$4 ~ /^TCP_DENIED\// { u = $7; sub(/^[A-Za-z]+:\/\//, "", u); sub(/\/.*/, "", u); print tolower(u) }' |
+    grep -E '^[a-z0-9.-]+(:[0-9]+)?$' | sort | uniq -c | sort -rn || true)
+  if [[ -z $refused ]]; then
+    echo "The proxy hasn't refused anything since it started."
+    return
+  fi
+  echo "Refused since the proxy started (times, host:port):"
+  printf '%s\n' "$refused"
+  echo "To allow a domain: claude-sandbox allow <domain>"
 }
 
 approve_dockerfile() {
@@ -323,7 +371,11 @@ start() {
   approve_allowlist && allowlist_changed=true
   approve_dockerfile || true
   ensure_images
+  local before
+  before=$(compose ps -q claude 2>/dev/null || true)
   compose --progress quiet up -d --wait
+  [[ -z $before || $(compose ps -q claude) == "$before" ]] ||
+    echo "The claude container was recreated, ending any Claude session in it. To pick it up: claude-sandbox claude --continue"
   if $allowlist_changed; then reload_proxy; fi
 }
 
@@ -417,6 +469,8 @@ verify() {
   check pass "Claude has no capabilities" claude \
     'grep -qE "^CapEff:[[:space:]]+0+$" /proc/self/status && grep -qE "^CapBnd:[[:space:]]+0+$" /proc/self/status'
   check fail ".claude-sandbox not writable" claude 'touch /workspace/.claude-sandbox/x && rm /workspace/.claude-sandbox/x'
+  check pass "Claude's sandbox instructions in place, and Claude can't change them or add managed settings" claude \
+    '[ -s /etc/claude-code/CLAUDE.md ] && ! touch /etc/claude-code/CLAUDE.md && ! touch /etc/claude-code/managed-settings.json'
 
   echo "claude container (git):"
   check pass "git works in the worktree" claude 'git rev-parse -q --verify HEAD'
@@ -529,6 +583,8 @@ case "${1:-}" in
     reload_proxy
     ;;
   verify) verify ;;
+  allow) shift && allow "$@" ;;
+  denied) denied ;;
   logs) require_instance && compose logs -f proxy ;;
   info) info ;;
   list) list ;;

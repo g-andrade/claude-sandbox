@@ -2,6 +2,7 @@
 # (keeps .env and instances/ out of the build).
 *
 !claude/install-layer
+!claude/sandbox-policy.md
 !cli/fetch
 !firewall/sandbox-init
 !proxy/squid.conf

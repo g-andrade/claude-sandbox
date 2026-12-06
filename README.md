@@ -67,8 +67,10 @@ From inside a project:
 | `claude-sandbox shell` | Bash in the sandbox |
 | `claude-sandbox up` | Start it, rebuilding its image if the toolchain changed |
 | `claude-sandbox verify` | Check that allowed traffic works and everything else is blocked |
+| `claude-sandbox denied` | List the hosts the proxy refused since it started |
+| `claude-sandbox allow <domain>...` | Add domains to the project's allowlist and apply them, no restart |
 | `claude-sandbox logs` | Follow the proxy log (every allowed and denied request) |
-| `claude-sandbox reload` | Apply allowlist changes |
+| `claude-sandbox reload` | Apply allowlist changes made by editing the file |
 | `claude-sandbox info` | Settings file, worktree, dev server URL, toolchain, allowlist and services paths |
 | `claude-sandbox down` / `rm` | Stop / delete the sandbox (`rm` also deletes its home directory, worktree and services' volumes; `claude/` branches stay) |
 
@@ -104,12 +106,32 @@ the next `claude-sandbox up`. The default is plain `debian:trixie-slim`.
 | Python | `pypi.org` `files.pythonhosted.org` |
 | Elixir/Erlang | `hex.pm` `repo.hex.pm` `builds.hex.pm` |
 
-A request was blocked? Run `claude-sandbox logs`, look for `TCP_DENIED`, add the
-domain if you trust it, then `claude-sandbox reload`.
+A request was blocked? `claude-sandbox denied` lists what the proxy refused,
+and `claude-sandbox allow <domain>` adds a domain you trust and applies it
+(`.example.com` also allows subdomains). Editing the file and running
+`claude-sandbox reload` works too.
 
 The home directory (`/home/sandbox`) persists per sandbox, so Claude's config
 and dependency caches (`~/.mix`, `~/.hex`, `~/.cache`, `~/.npm`) survive
 restarts.
+
+## When Claude needs something
+
+Claude knows it's in a sandbox: `claude/sandbox-policy.md` is installed as
+Claude Code's managed CLAUDE.md (`/etc/claude-code/CLAUDE.md`), which every
+project loads and none can exclude. It tells Claude to stop and ask you,
+rather than work around a limit, for:
+
+- a blocked domain: `claude-sandbox allow <domain>`, no restart;
+- a system package: a line in `.claude-sandbox/Dockerfile`, then
+  `claude-sandbox up`;
+- a service such as a database: see [Services](#services);
+- your latest work: commit it, and Claude merges or rebases onto it.
+
+It also covers how git and the dev server work here. Changing the toolchain
+or services recreates the container, which ends Claude's session; files in
+the worktree stay, and `claude-sandbox claude --continue` picks the
+conversation up again.
 
 ## Git
 

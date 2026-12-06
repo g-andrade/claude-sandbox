@@ -18,3 +18,9 @@ COPY claude/install-layer /tmp/install-layer
 RUN sh /tmp/install-layer "$LIBC" "$HOST_UID" "$HOST_GID" && rm /tmp/install-layer
 COPY --from=cli /opt/claude/${LIBC}/claude /usr/local/bin/claude
 ENV USE_BUILTIN_RIPGREP=${BUILTIN_RIPGREP}
+# What Claude should know about the sandbox, as Claude Code's managed policy
+# CLAUDE.md: loaded in every project, and projects can't exclude it. Root's,
+# so Claude can't change it. Replaces anything the base image put there
+# (managed settings, for one).
+RUN rm -rf /etc/claude-code
+COPY claude/sandbox-policy.md /etc/claude-code/CLAUDE.md
